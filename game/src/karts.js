@@ -1,164 +1,219 @@
-// karts.js — kart physics (drift, mini-turbo, off-road, wall scrape), the
-// eight racers, grid placement, lap/progress tracking and rival AI driving.
+// Sunspill Grand Prix — kart physics and rival AI.
+// A kart is a point with a heading and a velocity vector. Grip bleeds off
+// the sideways part of velocity; drifting loosens that grip on purpose and
+// banks a mini-turbo. The AI steers toward a look-ahead point on the
+// spline with a per-driver racing-line offset and reaction wobble.
 
-import { N, START_INDEX, TRACK_WIDTH, SHORTCUT, distToShortcut, nearestSample, offsetPoint, sampleAt } from './track.js';
+import { pointAt, nearest, surfaceAt, arcDelta, ROAD_HALF } from './track.js';
 
 export const RACERS = [
-  { name: 'YOU · Pip', short: 'Pip', body: '#ffcf3f', trim: '#e4572e', helmet: '#fff3d6', skill: 1 },
-  { name: 'Zara', short: 'Zara', body: '#e63b7a', trim: '#7a1e46', helmet: '#ffe3ef', skill: 0.985 },
-  { name: 'Milo', short: 'Milo', body: '#2ea6ff', trim: '#14507e', helmet: '#dff3ff', skill: 0.975 },
-  { name: 'Fern', short: 'Fern', body: '#37c978', trim: '#17603a', helmet: '#e2ffe9', skill: 0.965 },
-  { name: 'Otto', short: 'Otto', body: '#ff7a29', trim: '#8a3c0d', helmet: '#ffedd9', skill: 0.955 },
-  { name: 'Lumi', short: 'Lumi', body: '#9b6bff', trim: '#4c2a8f', helmet: '#eee6ff', skill: 0.945 },
-  { name: 'Bram', short: 'Bram', body: '#f2f2f2', trim: '#33404f', helmet: '#ffe08a', skill: 0.935 },
-  { name: 'Nox', short: 'Nox', body: '#26324a', trim: '#67e8f9', helmet: '#c9f6ff', skill: 0.925 },
+  { name: 'Pip',    color: '#ffcf3f', trim: '#2b6cb0', skill: 1.00 },
+  { name: 'Marnie', color: '#ef476f', trim: '#ffffff', skill: 0.985 },
+  { name: 'Basil',  color: '#06d6a0', trim: '#14532d', skill: 0.975 },
+  { name: 'Odette', color: '#8ecae6', trim: '#023047', skill: 0.99 },
+  { name: 'Rocco',  color: '#f4845f', trim: '#5f0f40', skill: 0.965 },
+  { name: 'Suki',   color: '#c77dff', trim: '#3c096c', skill: 0.98 },
+  { name: 'Tomas',  color: '#90e0a8', trim: '#1b4332', skill: 0.955 },
+  { name: 'Vera',   color: '#f1fa8c', trim: '#7f4f24', skill: 0.97 },
 ];
 
-const TAU = Math.PI * 2;
-export const wrapAngle = (a) => ((a + Math.PI) % TAU + TAU) % TAU - Math.PI;
+const BASE_TOP = 430;        // px/s on tarmac, no boost
+const BOOST_TOP = 620;
+const ACCEL = 340;
+const BRAKE = 520;
+const REVERSE_TOP = 130;
 
-export function makeKart(i) {
+export function makeKart(def, slot, isPlayer) {
   return {
-    id: i, ...RACERS[i], isPlayer: i === 0,
-    x: 0, y: 0, angle: 0, vx: 0, vy: 0, speed: 0, steerVis: 0,
-    sample: START_INDEX, progress: 0, lap: 1, place: i + 1,
-    drift: 0, driftDir: 0, boost: 0, spin: 0, shield: 0, item: null,
-    offroad: false, finished: false, finishTime: 0, aiOffset: 0, aiThink: Math.random() * 2,
-    itemTimer: 0, wheel: 0, scrape: 0,
+    def, name: def.name, color: def.color, trim: def.trim,
+    isPlayer, slot,
+    x: 0, y: 0, angle: 0, vx: 0, vy: 0,
+    hint: -1, arc: 0, progress: 0, lap: 1, finished: false, finishTime: 0,
+    position: slot + 1, item: null, itemTimer: 0,
+    boost: 0, shield: 0, spin: 0, driftCharge: 0, drifting: false,
+    surface: 'road', speed: 0, wrongWay: 0, padCooldown: 0,
+    ai: {
+      offset: (slot % 2 === 0 ? -1 : 1) * (18 + slot * 5),
+      wobble: Math.random() * Math.PI * 2,
+      itemDelay: 2 + Math.random() * 4,
+      aggression: 0.85 + Math.random() * 0.3,
+    },
   };
 }
 
-// Two-by-two staggered grid behind the start line, player in pole position row 2
-// (a fair fight: three rivals ahead to chase, four behind pressing).
-export function placeOnGrid(karts) {
-  const order = [1, 2, 0, 3, 4, 5, 6, 7];
-  order.forEach((kartId, slot) => {
-    const k = karts[kartId];
-    const row = Math.floor(slot / 2), col = slot % 2;
-    const index = START_INDEX - 6 - row * 9;
-    const side = col === 0 ? -42 : 42;
-    const p = offsetPoint(index, side);
-    Object.assign(k, { x: p.x, y: p.y, angle: p.angle, vx: 0, vy: 0, speed: 0,
-      sample: ((index % N) + N) % N, progress: -6 - row * 9, lap: 1, item: null,
-      drift: 0, boost: 0, spin: 0, shield: 0, finished: false, finishTime: 0 });
+// Place the field on a 2x4 grid behind the start line, player in slot 4
+// (third row) so there is a pack to fight through from the lights.
+export function placeGrid(karts) {
+  karts.forEach((k, i) => {
+    const row = Math.floor(i / 2), col = i % 2;
+    const p = pointAt(-70 - row * 64, col === 0 ? -42 : 42);
+    k.x = p.x; k.y = p.y; k.angle = p.angle;
+    k.vx = k.vy = 0; k.progress = -70 - row * 64; k.arc = k.progress;
+    k.hint = nearest(k.x, k.y).index;
+    k.lap = 1; k.finished = false; k.finishTime = 0;
+    k.item = null; k.boost = k.shield = k.spin = 0; k.driftCharge = 0;
   });
 }
 
-const MAX_SPEED = 432;          // px/s on asphalt
-const BOOST_SPEED = 618;
-const ACCEL = 385;
+function angleWrap(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
 
-// Advance one kart. controls = { throttle:-1..1, steer:-1..1, drift:bool }.
-export function driveKart(k, controls, dt, events) {
+// One physics step. `ctl` = { throttle:-1..1, steer:-1..1, drift:bool }.
+// `pace` scales top speed (difficulty / rubber-banding for AI).
+export function stepKart(k, ctl, dt, pace = 1) {
+  const near = nearest(k.x, k.y, k.hint);
+  k.hint = near.index;
+  k.surface = surfaceAt(k.x, k.y, near);
+
+  // Progress: integrate arc movement so laps survive shortcutting.
+  const moved = arcDelta(k.arc, near.dist);
+  if (Math.abs(moved) < 260) k.progress += moved;
+  k.arc = near.dist;
+
+  const fx = Math.cos(k.angle), fy = Math.sin(k.angle);
+  const forward = k.vx * fx + k.vy * fy;
+  k.speed = forward;
+
   if (k.spin > 0) {
     k.spin -= dt;
-    k.angle += dt * 11 * (k.spin > 0.45 ? 1 : -0.4);   // one clean spin, then grip returns
+    k.angle += dt * 11;
     k.vx *= Math.pow(0.12, dt); k.vy *= Math.pow(0.12, dt);
-  } else {
-    const near = nearestSample(k.x, k.y);
-    const onShortcut = distToShortcut(k.x, k.y) < SHORTCUT.width / 2;
-    k.offroad = near.dist > TRACK_WIDTH / 2 && !onShortcut;
-    const surfaceMax = (k.offroad ? 235 : (onShortcut ? 400 : MAX_SPEED)) * (k.paceCap || 1);
-    const cap = k.boost > 0 ? BOOST_SPEED : surfaceMax;
-    if (k.boost > 0) k.boost -= dt;
-
-    const fwd = { x: Math.cos(k.angle), y: Math.sin(k.angle) };
-    let fSpeed = k.vx * fwd.x + k.vy * fwd.y;
-
-    // Drift: hold drift while steering at speed to charge a mini-turbo.
-    const wantDrift = controls.drift && Math.abs(controls.steer) > 0.25 && fSpeed > 205;
-    if (wantDrift && k.drift === 0) k.driftDir = Math.sign(controls.steer);
-    if (wantDrift) k.drift = Math.min(1.6, k.drift + dt);
-    else if (k.drift > 0) {
-      if (k.drift > 0.55) { k.boost = Math.max(k.boost, 0.55 + k.drift * 0.45); events.push({ type: 'miniturbo', kart: k }); }
-      k.drift = 0; k.driftDir = 0;
-    }
-
-    const steerAuthority = Math.min(1, Math.abs(fSpeed) / 190) * (fSpeed < 0 ? -1 : 1);
-    const turnRate = (k.drift > 0 ? 3.15 : 2.35) * steerAuthority;
-    k.angle += controls.steer * turnRate * dt;
-    k.steerVis += ((controls.steer * 0.5) - k.steerVis) * Math.min(1, dt * 12);
-
-    if (controls.throttle > 0) fSpeed += ACCEL * controls.throttle * dt * (fSpeed < cap ? 1 : 0.15);
-    else if (controls.throttle < 0) fSpeed += (fSpeed > 30 ? -620 : -260) * dt;
-    // Drag + rolling resistance; boost pins you toward boost speed.
-    fSpeed -= fSpeed * (k.offroad ? 0.9 : 0.32) * dt;
-    if (k.boost > 0) fSpeed += (BOOST_SPEED - fSpeed) * Math.min(1, dt * 3.2);
-    fSpeed = Math.max(-150, Math.min(BOOST_SPEED + 36, fSpeed));
-
-    // Grip: velocity is pulled toward the facing direction; drifting loosens it.
-    const nf = { x: Math.cos(k.angle), y: Math.sin(k.angle) };
-    const latX = k.vx - nf.x * (k.vx * nf.x + k.vy * nf.y);
-    const latY = k.vy - nf.y * (k.vx * nf.x + k.vy * nf.y);
-    const grip = Math.pow(k.drift > 0 ? 0.045 : 0.0001, dt);
-    k.vx = nf.x * fSpeed + latX * grip;
-    k.vy = nf.y * fSpeed + latY * grip;
-    k.speed = fSpeed;
+    k.x += k.vx * dt; k.y += k.vy * dt;
+    return;
   }
+
+  const surfaceTop = k.surface === 'road' ? 1 : k.surface === 'dirt' ? 0.82 : 0.46;
+  let top = BASE_TOP * pace * surfaceTop;
+  if (k.boost > 0) { top = BOOST_TOP * Math.max(pace, 0.9); k.boost -= dt; }
+  if (k.shield > 0) k.shield -= dt;
+  if (k.padCooldown > 0) k.padCooldown -= dt;
+
+  // Steering authority grows with speed, then eases off at the top end.
+  const speedFactor = Math.min(1, Math.abs(forward) / 150);
+  const wantDrift = ctl.drift && Math.abs(ctl.steer) > 0.15 && forward > 190;
+  if (wantDrift && !k.drifting) k.driftCharge = 0;
+  k.drifting = wantDrift;
+  const turnRate = (k.drifting ? 3.1 : 2.45) * speedFactor;
+  k.angle += ctl.steer * turnRate * dt * (forward < 0 ? -1 : 1);
+  if (k.drifting) k.driftCharge = Math.min(1.6, k.driftCharge + dt);
+
+  const nfx = Math.cos(k.angle), nfy = Math.sin(k.angle);
+  if (ctl.throttle > 0) {
+    const room = Math.max(0, 1 - forward / top);
+    k.vx += nfx * ACCEL * room * ctl.throttle * dt * (k.boost > 0 ? 1.7 : 1);
+    k.vy += nfy * ACCEL * room * ctl.throttle * dt * (k.boost > 0 ? 1.7 : 1);
+  } else if (ctl.throttle < 0) {
+    if (forward > 24) {           // brake
+      k.vx -= nfx * BRAKE * dt; k.vy -= nfy * BRAKE * dt;
+    } else if (forward > -REVERSE_TOP) {   // reverse away from trouble
+      k.vx -= nfx * ACCEL * 0.55 * dt; k.vy -= nfy * ACCEL * 0.55 * dt;
+    }
+  }
+
+  // Grip: kill lateral velocity. Drifting keeps a slide; grass is loose.
+  const latX = -nfy, latY = nfx;
+  const lateral = k.vx * latX + k.vy * latY;
+  const grip = k.drifting ? 1.7 : k.surface === 'grass' ? 3.2 : 8.5;
+  const bleed = lateral * Math.min(1, grip * dt);
+  k.vx -= latX * bleed; k.vy -= latY * bleed;
+
+  // Rolling drag, stronger off-road and when coasting.
+  const drag = k.surface === 'grass' ? 1.15 : ctl.throttle === 0 ? 0.55 : 0.16;
+  const keep = Math.pow(1 - drag * 0.32, dt * 3);
+  k.vx *= keep; k.vy *= keep;
+
+  // Soft world bounds so nobody leaves the festival grounds.
   k.x += k.vx * dt; k.y += k.vy * dt;
-  k.wheel += (k.speed * dt) / 13;
-  k.scrape = Math.max(0, k.scrape - dt * 3);
+  k.x = Math.max(36, Math.min(2564, k.x));
+  k.y = Math.max(36, Math.min(1764, k.y));
 
-  // Outer wall: a soft tyre barrier just beyond the grass verge.
-  const near = nearestSample(k.x, k.y);
-  const limit = TRACK_WIDTH / 2 + 118;
-  if (near.dist > limit && distToShortcut(k.x, k.y) > SHORTCUT.width / 2 + 60) {
-    const c = sampleAt(near.index);
-    const dx = k.x - c.x, dy = k.y - c.y, d = Math.hypot(dx, dy) || 1;
-    k.x = c.x + (dx / d) * limit; k.y = c.y + (dy / d) * limit;
-    const push = (k.vx * dx + k.vy * dy) / d;
-    if (push > 0) { k.vx -= (dx / d) * push * 1.35; k.vy -= (dy / d) * push * 1.35; }
-    if (Math.abs(k.speed) > 180 && k.scrape === 0) { k.scrape = 1; events.push({ type: 'scrape', kart: k }); }
-  }
-
-  // Progress: accumulate sample-index deltas (shortcut jumps count, laps wrap).
-  const idx = nearestSample(k.x, k.y).index;
-  let delta = idx - k.sample;
-  if (delta > N / 2) delta -= N; else if (delta < -N / 2) delta += N;
-  if (Math.abs(delta) < 190) k.progress += delta;
-  k.sample = idx;
-  k.lap = Math.max(1, Math.floor(k.progress / N) + 1);
+  // Wrong-way flag: heading opposed to the centreline while moving.
+  const facing = Math.cos(angleWrap(k.angle - near.angle));
+  k.wrongWay = (facing < -0.55 && Math.abs(forward) > 60)
+    ? Math.min(2, k.wrongWay + dt) : Math.max(0, k.wrongWay - dt * 2);
 }
 
-// Kart-to-kart bumps: gentle positional separation + a nudge, never a spin.
-export function collideKarts(karts) {
-  for (let i = 0; i < karts.length; i++) for (let j = i + 1; j < karts.length; j++) {
-    const a = karts[i], b = karts[j];
-    const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
-    if (d > 0 && d < 46) {
-      const push = (46 - d) / 2, ux = dx / d, uy = dy / d;
-      a.x -= ux * push; a.y -= uy * push; b.x += ux * push; b.y += uy * push;
-      a.vx -= ux * 26; a.vy -= uy * 26; b.vx += ux * 26; b.vy += uy * 26;
+// Release a drift: banked charge becomes a mini-turbo. Returns boost secs.
+export function releaseDrift(k) {
+  if (!k.drifting) return 0;
+  k.drifting = false;
+  const charge = k.driftCharge;
+  k.driftCharge = 0;
+  if (charge > 0.85) { k.boost = Math.max(k.boost, 0.95); return 0.95; }
+  if (charge > 0.4) { k.boost = Math.max(k.boost, 0.5); return 0.5; }
+  return 0;
+}
+
+// AI control for one rival. Looks ahead proportionally to speed, aims for
+// its racing-line offset, brakes for sharp heading error, and occasionally
+// changes line to pass a kart directly ahead.
+export function aiControl(k, karts, dt, time) {
+  const look = 150 + Math.abs(k.speed) * 0.62;
+  const wob = Math.sin(time * 0.35 + k.ai.wobble) * 14;
+  let target = pointAt(k.arc + look, k.ai.offset + wob);
+
+  // Overtaking: if someone is just ahead, swing to the emptier side.
+  for (const other of karts) {
+    if (other === k) continue;
+    const gap = other.progress - k.progress;
+    if (gap > 6 && gap < 95) {
+      const side = (other.x - k.x) * -Math.sin(k.angle) +
+                   (other.y - k.y) * Math.cos(k.angle);
+      target = pointAt(k.arc + look, (side > 0 ? -1 : 1) * (ROAD_HALF - 34));
+      break;
     }
   }
+
+  const want = Math.atan2(target.y - k.y, target.x - k.x);
+  const err = angleWrap(want - k.angle);
+  const steer = Math.max(-1, Math.min(1, err * 2.6));
+  let throttle = 1;
+  if (Math.abs(err) > 0.85) throttle = 0.25;
+  else if (Math.abs(err) > 0.5) throttle = 0.62;
+  if (k.surface === 'grass') throttle = 1;   // power out of trouble
+  const drift = Math.abs(err) > 0.42 && k.speed > 260 && k.ai.aggression > 0.95;
+  if (!drift && k.drifting) releaseDrift(k);
+  return { throttle, steer, drift };
 }
 
-// Rival AI: aim at a point ahead on a personal racing line, brake for curvature,
-// drift the tight bends, and use items with a human-ish delay. Mild rubber-banding
-// keeps the pack honest without teleporting anyone.
-export function aiControls(k, player, difficulty, dt) {
-  k.aiThink -= dt;
-  if (k.aiThink <= 0) { k.aiThink = 1.6 + Math.random() * 2.2; k.aiOffset = (Math.random() * 2 - 1) * 52; }
-  const look = 26 + Math.abs(k.speed) * 0.075;
-  const target = offsetPoint(k.sample + look, k.aiOffset);
-  const desired = Math.atan2(target.y - k.y, target.x - k.x);
-  const diff = wrapAngle(desired - k.angle);
-  const ahead = sampleAt(k.sample + 34);
-  const curvature = Math.abs(wrapAngle(ahead.angle - sampleAt(k.sample).angle));
-  const gap = (player.progress - k.progress) / N;           // laps behind the player
-  const band = 1 + Math.max(-0.05, Math.min(0.09, gap * 0.3));
-  const pace = k.skill * difficulty * band;
-  let throttle = 1;
-  if (curvature > 0.85 && k.speed > 288 * pace) throttle = 0.25;
-  if (Math.abs(diff) > 1.15) throttle = -0.4;
-  const steer = Math.max(-1, Math.min(1, diff * 2.4));
-  const drift = curvature > 0.62 && k.speed > 278 && Math.abs(steer) > 0.55;
-  return { throttle, steer, drift, pace };
+// Gentle rubber-banding keeps the pack honest without feeling scripted:
+// rivals far behind the player gain a little pace, leaders lose a little.
+export function aiPace(k, player, difficulty) {
+  const base = { rookie: 0.90, club: 0.965, pro: 1.015 }[difficulty] ?? 0.965;
+  const gap = player.progress - k.progress;
+  const band = Math.max(-0.035, Math.min(0.05, gap / 9000));
+  return base * k.def.skill + band;
+}
+
+// Kart-to-kart bumps: soft circle push-apart with a little speed exchange.
+export function collideKarts(karts) {
+  for (let i = 0; i < karts.length; i++)
+    for (let j = i + 1; j < karts.length; j++) {
+      const a = karts[i], b = karts[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d2 = dx * dx + dy * dy, min = 44;
+      if (d2 === 0 || d2 > min * min) continue;
+      const d = Math.sqrt(d2), push = (min - d) / 2;
+      const ux = dx / d, uy = dy / d;
+      a.x -= ux * push; a.y -= uy * push;
+      b.x += ux * push; b.y += uy * push;
+      const rel = (b.vx - a.vx) * ux + (b.vy - a.vy) * uy;
+      if (rel < 0) {
+        const impulse = -rel * 0.42;
+        a.vx -= ux * impulse; a.vy -= uy * impulse;
+        b.vx += ux * impulse; b.vy += uy * impulse;
+      }
+    }
 }
 
 export function rankKarts(karts) {
   const sorted = [...karts].sort((a, b) =>
-    (b.finished - a.finished) || (a.finished ? a.finishTime - b.finishTime : b.progress - a.progress));
-  sorted.forEach((k, i) => { k.place = i + 1; });
+    (b.finished - a.finished) ||
+    (a.finished && b.finished ? a.finishTime - b.finishTime
+                               : b.progress - a.progress));
+  sorted.forEach((k, i) => { k.position = i + 1; });
   return sorted;
 }
